@@ -81,4 +81,11 @@ revoke all on table public.site_jobs      from anon, authenticated;
 revoke all on table public.site_job_pages from anon, authenticated;
 revoke all on function public.site_jobs_set_updated_at() from public, anon, authenticated;
 
+GRANT USAGE ON SCHEMA public TO service_role;
+
+GRANT ALL PRIVILEGES ON TABLE
+  public.site_jobs,
+  public.site_job_pages
+TO service_role;
+
 commit;

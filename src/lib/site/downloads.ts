@@ -21,7 +21,7 @@ const MAX_PAGES_PER_ZIP = 500;
 const hostOf = (u: string) => { try { return new URL(u).host.replace(/[^a-z0-9.-]/gi, "_"); } catch { return "website"; } };
 
 /** pages: "all" or a comma-separated list of page numbers; format: docx | json; level: fast | deep. */
-export async function buildDownload(job: SiteJob, q: { pages?: string | null; format?: string | null; level?: string | null }): Promise<DownloadResult> {
+export async function buildDownload(job: SiteJob, q: { pages?: string | null; format?: string | null; level?: string | null }, opts: { deepDirs?: Map<number, string> } = {}): Promise<DownloadResult> {
   const format = q.format || "docx";
   if (format !== "docx" && format !== "json") return { ok: false, status: 400, error: 'The format must be "docx" (Word) or "json".' };
   const deep = q.level === "deep";
@@ -48,7 +48,7 @@ export async function buildDownload(job: SiteJob, q: { pages?: string | null; fo
     }
   }
 
-  const dirOf = (p: SitePage) => (deep && p.auditId ? getJob(p.auditId)?.dir || path.join(JOB_ROOT, p.auditId) : undefined);
+  const dirOf = (p: SitePage) => (deep && p.auditId ? opts.deepDirs?.get(p.no) || getJob(p.auditId)?.dir || path.join(JOB_ROOT, p.auditId) : undefined);
   const fileFor = async (p: SitePage) => {
     const report = run.reports.get(p.no) ?? null;
     const view = pageView(p, report, level);

@@ -21,6 +21,8 @@ export interface Job {
   siteJobId?: string; // set when the audit is one page of a Full Website Testing job
   /** Read from Supabase: the audit ran on another server instance, so its screenshots are in Storage, not in `dir`. */
   remote?: boolean;
+  /** Saved in Supabase (a Deep Testing page with shared storage): its screenshots are also in Storage. */
+  persisted?: boolean;
 }
 
 const JOB_ID = /^[0-9a-f-]{36}$/;
@@ -29,6 +31,22 @@ export const SCREENSHOT_FILE = /^issue-\d{2,3}-[a-z0-9-]+\.png$/;
 export const AUDIT_FAILED_ERROR = "The audit failed unexpectedly. Please try again.";
 export const SAVE_FAILED_ERROR = "The audit finished, but its results could not be saved. Please try again.";
 export const STALE_JOB_ERROR = "The audit stopped unexpectedly before it finished. Please try again.";
+export const STORAGE_NOT_CONFIGURED_ERROR = "The audit service is not configured correctly (job storage is missing). Please contact the site administrator.";
+
+/**
+ * Thrown by createJob on a serverless host (Vercel) when Supabase is not configured. There, the route that starts an
+ * audit and the route that reports its status run in different function instances that share no memory, so an
+ * in-memory job could never be found again ("Audit not found or expired."). Nothing is started in that case.
+ */
+export class AuditStorageNotConfiguredError extends Error {
+  constructor() {
+    super("SUPABASE_URL and SUPABASE_SECRET_KEY must be set on serverless hosts (Vercel): in-memory audit jobs are not shared between function instances.");
+    this.name = "AuditStorageNotConfiguredError";
+  }
+}
+
+/** Vercel sets VERCEL=1 for builds and functions. Jobs kept only in memory cannot work there. */
+const isServerlessHost = () => !!process.env.VERCEL;
 
 /**
  * Slot pools: a page test holds a slot of its pool while it runs; waiters are served FIFO.
@@ -148,10 +166,10 @@ class JobPersistence {
   private snapshot = () => ({ heartbeat_at: new Date().toISOString(), progress: [...this.job.progress] });
 
   /** Inserts the row. Must succeed before the job id is handed to the browser, so every instance can find it. */
-  async create() {
+  async create(ttlMs = config.jobTtlMs) {
     const j = this.job;
     await store.insertJobRow({ id: j.id, url: j.url, state: j.state, progress: [...j.progress], created_at: iso(j.createdAt),
-      heartbeat_at: new Date().toISOString(), expires_at: iso(j.createdAt + config.jobTtlMs) });
+      heartbeat_at: new Date().toISOString(), expires_at: iso(j.createdAt + ttlMs) });
     this.beat = setInterval(() => void this.heartbeat(), config.auditHeartbeatMs);
     this.beat.unref?.();
   }
@@ -214,6 +232,8 @@ async function failJob(job: Job, persist: JobPersistence | undefined, error: str
  * only after the screenshots and the report were saved. Rejects (with nothing started) if the job row cannot be created.
  */
 export async function createJob(url: string, opts: { keepAlive?: (task: Promise<unknown>) => void } = {}): Promise<Job> {
+  // fail fast instead of starting an audit whose status no other function instance could ever read
+  if (!isSupabaseConfigured() && isServerlessHost()) throw new AuditStorageNotConfiguredError();
   cleanup();
   const job = newJob(url);
   const persist = isSupabaseConfigured() ? new JobPersistence(job) : undefined;
@@ -262,7 +282,7 @@ export async function createJob(url: string, opts: { keepAlive?: (task: Promise<
   return job;
 }
 
-const usesStore = (job: Job) => !job.siteJobId && isSupabaseConfigured();
+const usesStore = (job: Job) => isSupabaseConfigured() && (!job.siteJobId || !!job.persisted || !!job.remote);
 
 function rowToJob(row: store.AuditJobRow): Job {
   return {
@@ -339,7 +359,7 @@ export async function withJobScreenshots<T>(job: Job, fn: (dir: string) => Promi
  */
 export async function runPageAudit(url: string, siteJobId: string, opts: { signal?: AbortSignal; onStart?: (auditId: string) => void; progress?: (m: string) => void } = {}): Promise<{ auditId: string; report: AuditReport }> {
   const job = newJob(url, siteJobId);
-  const progress = (m: string) => { progressFn(job)(m); opts.progress?.(m); };
+  const progress = (m: string) => { progressFn(job)(m); opts.progress?.(m); persist?.progressChanged(); };
   let release: () => void;
   try {
     release = await acquireAuditSlot(opts.signal);
@@ -349,19 +369,63 @@ export async function runPageAudit(url: string, siteJobId: string, opts: { signa
     throw e;
   }
   job.state = "running";
+  // With Supabase the page's audit (report + screenshots) is also saved like a Single Page Audit, so its report,
+  // screenshots and Word file are served by the /api/audit/[id] routes on any instance, as long as the website results live.
+  let persist: JobPersistence | undefined = isSupabaseConfigured() ? new JobPersistence(job) : undefined;
+  if (persist) {
+    try {
+      await persist.create(config.site.resultsTtlMs);
+      job.persisted = true;
+      await persist.running();
+    } catch {
+      persist.stop();
+      persist = undefined; // the website job still keeps this page's report; only the separate audit view is unavailable
+      console.error("[audit] Deep Testing page could not be saved", job.id);
+    }
+  }
   opts.onStart?.(job.id);
   try {
     const report = await runAudit(url, job.dir, progress, { signal: opts.signal });
+    if (persist) {
+      try {
+        await persist.uploadScreenshots(report);
+        await persist.finish({ state: "done", report, error: null });
+      } catch (e) {
+        console.error("[audit] Deep Testing page results could not be saved", job.id, (e as Error).message);
+        await persist.finish({ state: "error", error: SAVE_FAILED_ERROR, report: null }).catch(() => {});
+      }
+    }
     job.report = report;
     job.state = "done";
     return { auditId: job.id, report };
   } catch (e) {
     job.state = "error";
     job.error = String((e as Error).message || e).slice(0, 200);
+    await persist?.finish({ state: "error", error: job.error, report: null }).catch(() => {});
     throw Object.assign(e as Error, { auditId: job.id });
   } finally {
+    persist?.stop();
     release();
   }
+}
+
+/**
+ * Runs `fn` with a folder of screenshots for each given audit (page number → audit id): the audit's own folder when its
+ * screenshots are on this instance's disk, otherwise a temporary folder downloaded from private Storage (always deleted
+ * afterwards). An audit that cannot be found keeps its usual folder path (the Word report leaves out missing images).
+ */
+export async function withAuditDirs<T>(ids: Map<number, string>, fn: (dirs: Map<number, string>) => Promise<T>): Promise<T> {
+  const entries = [...ids];
+  const dirs = new Map<number, string>();
+  const step = async (i: number): Promise<T> => {
+    if (i === entries.length) return fn(dirs);
+    const [no, id] = entries[i];
+    let job: Job | undefined;
+    try { job = await getAuditJob(id); } catch { job = undefined; }
+    if (!job) { dirs.set(no, path.join(JOB_ROOT, id)); return step(i + 1); }
+    return withJobScreenshots(job, async (dir) => { dirs.set(no, dir); return step(i + 1); });
+  };
+  return step(0);
 }
 
 /**

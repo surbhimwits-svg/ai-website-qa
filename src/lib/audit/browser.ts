@@ -32,25 +32,74 @@ export function redactSecrets(message: string): string {
  * Browserless WebSocket endpoint for Playwright's CDP connection; the token is passed as the `token` query parameter,
  * `timeout` keeps the session open for the whole audit (Browserless's default session limit is shorter than an audit).
  */
-export function browserlessEndpoint(): string {
+export function browserlessEndpoint(sessionMs: number = sessionLimitMs()): string {
   const u = new URL(config.browserlessUrl);
   u.searchParams.set("token", config.browserlessToken);
-  u.searchParams.set("timeout", String(config.browserlessSessionTimeoutMs));
+  u.searchParams.set("timeout", String(sessionMs));
   return u.toString();
 }
+
+/** Browserless's own default session length; every plan accepts it. */
+export const BROWSERLESS_DEFAULT_SESSION_MS = 60_000;
+/** A new remote session is started before a page visit when less than this is left of the current one. */
+export const SESSION_VISIT_RESERVE_MS = 45_000;
+const bl = globalThis as unknown as { __qaBrowserlessSessionMs?: number };
+/** The session length requested from Browserless: BROWSERLESS_SESSION_TIMEOUT_SECONDS, or 60 s once the plan rejected it. */
+export const sessionLimitMs = () => bl.__qaBrowserlessSessionMs ?? config.browserlessSessionTimeoutMs;
+/** Remote sessions: when each started and how long it may live (local browsers are not listed). */
+const sessions = new WeakMap<Browser, { startedAt: number; limitMs: number }>();
+
+const connectOnce = (sessionMs: number) => chromium.connectOverCDP(browserlessEndpoint(sessionMs), { timeout: config.browserlessConnectTimeoutMs });
 
 /**
  * Connects to a remote Chromium on Browserless over CDP. CDP is used (not chromium.connect) because it does not require
  * the Browserless Playwright server to match this project's playwright-core version; routing, the SSRF guard,
  * screenshots and contexts all run through the local Playwright client exactly as with a local browser.
+ *
+ * Browserless checks the API key first (an invalid or missing key is HTTP 401) and then the request: a session `timeout`
+ * above the plan's limit (Free plan: 2 minutes) is rejected with HTTP 400. In that case the connection is retried once
+ * with Browserless's default 60 s session (accepted on every plan) and later sessions use 60 s; the audit starts a new
+ * session between screen sizes when needed (refreshBrowser), so no audit step is lost to the plan limit.
  */
-async function connectBrowserless(): Promise<Browser> {
-  const browser = await chromium.connectOverCDP(browserlessEndpoint(), { timeout: config.browserlessConnectTimeoutMs });
+export async function connectBrowserless(): Promise<Browser> {
+  let limitMs = sessionLimitMs();
+  let browser: Browser;
+  try {
+    browser = await connectOnce(limitMs);
+  } catch (e) {
+    const msg = redactSecrets((e as Error)?.message || String(e));
+    if (!/\b400\b/.test(msg) || limitMs <= BROWSERLESS_DEFAULT_SESSION_MS) throw e;
+    console.error(`[audit] Browserless rejected a ${Math.round(limitMs / 1000)} s session (HTTP 400): BROWSERLESS_SESSION_TIMEOUT_SECONDS is probably above your plan's session limit. Retrying with ${BROWSERLESS_DEFAULT_SESSION_MS / 1000} s sessions.`);
+    limitMs = BROWSERLESS_DEFAULT_SESSION_MS;
+    browser = await connectOnce(limitMs);
+    bl.__qaBrowserlessSessionMs = limitMs;
+  }
   const t0 = Date.now();
-  console.log(`[audit] Connected to Browserless (${new URL(config.browserlessUrl).host}), Chromium ${browser.version()}`);
+  sessions.set(browser, { startedAt: t0, limitMs });
+  console.log(`[audit] Connected to Browserless (${new URL(config.browserlessUrl).host}), Chromium ${browser.version()}, session limit ${Math.round(limitMs / 1000)} s`);
   // shows in the server logs when (and after how long) the remote session ended, e.g. a plan's session limit
   browser.on("disconnected", () => console.log(`[audit] Browserless session ended after ${Math.round((Date.now() - t0) / 1000)} s`));
   return browser;
+}
+
+/**
+ * Before a page visit: a remote session that has ended, or has less than SESSION_VISIT_RESERVE_MS left, is replaced by a
+ * new one, so a plan's session limit never cuts a visit short. Local browsers are returned unchanged. If a new session
+ * cannot be opened, the current browser is returned (that visit then reports its own error; the audit continues).
+ */
+export async function refreshBrowser(browser: Browser, progress?: (m: string) => void): Promise<Browser> {
+  const s = sessions.get(browser);
+  if (!s) return browser;
+  if (browser.isConnected() && Date.now() - s.startedAt < s.limitMs - SESSION_VISIT_RESERVE_MS) return browser;
+  try {
+    progress?.("Starting a new remote browser session (the previous one reached the Browserless session limit)…");
+    const next = await connectBrowserless();
+    await browser.close().catch(() => {});
+    return next;
+  } catch (e) {
+    console.error("[audit] A new Browserless session could not be opened:", redactSecrets((e as Error)?.message || String(e)).split("\n")[0].slice(0, 200));
+    return browser;
+  }
 }
 
 /**

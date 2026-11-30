@@ -1,6 +1,6 @@
 ﻿import fs from "node:fs";
 import { config } from "../config";
-import { launchBrowser } from "./browser";
+import { launchBrowser, refreshBrowser } from "./browser";
 import { collectDesktop, collectHttp, collectViewport, measureDesktopLoad, VIEWPORTS, type Raw, type ViewportResult } from "./collect";
 import { makeCategory, notTested, trunc } from "./common";
 import { detectChallenge, sourceDom } from "./sourceDom";
@@ -113,8 +113,10 @@ export async function runAudit(url: string, jobDir: string, progress: Progress, 
         // Each screen size is its own visit: a desktop render that only loaded too slowly does not stop the others.
         // They are skipped only when the page cannot be reached at all, or its browser results were discarded for security.
         if ((desktop.rendered || desktop.responded) && !raw.guard.privateResponses.length) {
-          for (const vp of VIEWPORTS.slice(0, 4)) { stopIfAborted(); raw.viewports.push(await collectViewport(raw, browser, target, vp, progress)); }
+          // a remote (Browserless) session close to its plan limit is replaced before each visit (local browsers: no-op)
+          for (const vp of VIEWPORTS.slice(0, 4)) { stopIfAborted(); browser = await refreshBrowser(browser, progress); raw.viewports.push(await collectViewport(raw, browser, target, vp, progress)); }
           stopIfAborted();
+          browser = await refreshBrowser(browser, progress);
           desktop.loadMs = await measureDesktopLoad(raw, browser, target, progress);
         } else {
           const why = `Not tested because the page could not be opened in the browser: ${desktop.error || "no response"}`;

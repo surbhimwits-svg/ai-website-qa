@@ -181,6 +181,92 @@ describe("local fallback (no Supabase variables)", () => {
   });
 });
 
+/**
+ * Production regression ("Audit not found or expired." on Vercel): POST /api/audit and GET /api/audit/[id] run in
+ * different function instances that share no memory, so an audit kept only in memory can never be found again.
+ */
+describe("serverless host (Vercel) without job storage", () => {
+  const post = (url = "https://example.com/") =>
+    POST(new Request("http://localhost/api/audit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }) }));
+  beforeEach(disableSupabase);
+  afterEach(() => { delete process.env.VERCEL; });
+
+  it("reproduces the bug: an in-memory audit is 'not found' when the status request reaches another instance", async () => {
+    const res = await post();
+    expect(res.status).toBe(202);
+    const { id } = await res.json();
+    await Promise.all(h.state.after);
+    forgetLocally(id); // the status route runs in a different function instance
+    const status = await getStatus(req(), ctx({ id }));
+    expect(status.status).toBe(404);
+    expect((await status.json()).error).toBe("Audit not found or expired.");
+  });
+
+  it("refuses to start (503 with a clear reason) instead of handing out an id that can never be found", async () => {
+    process.env.VERCEL = "1";
+    const engine = vi.mocked((await import("@/lib/audit/engine")).runAudit);
+    engine.mockClear();
+    const res = await post();
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body).toEqual({ error: jobs.STORAGE_NOT_CONFIGURED_ERROR });
+    expect(body.id).toBeUndefined();
+    expect(h.state.after).toHaveLength(0); // nothing was started or kept alive
+    expect(engine).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalledWith("[audit] not started:", expect.stringContaining("SUPABASE_URL and SUPABASE_SECRET_KEY"));
+    await expect(jobs.createJob("https://example.com/")).rejects.toBeInstanceOf(jobs.AuditStorageNotConfiguredError);
+  });
+
+  it("works on Vercel once Supabase is configured: the status is found from another instance", async () => {
+    process.env.VERCEL = "1";
+    enableSupabase();
+    const res = await post();
+    expect(res.status).toBe(202);
+    const { id } = await res.json();
+    await Promise.all(h.state.after);
+    forgetLocally(id);
+    const status = await getStatus(req(), ctx({ id }));
+    expect(status.status).toBe(200);
+    expect((await status.json()).state).toBe("done");
+  });
+});
+
+describe("Deep Testing pages (Full Website Testing) with Supabase", () => {
+  beforeEach(enableSupabase);
+  const SITE = "11111111-1111-4111-8111-111111111111";
+
+  it("saves the page's audit like a Single Page Audit: status, screenshots and Word images work on another instance", async () => {
+    const { auditId } = await jobs.runPageAudit("https://example.com/p", SITE);
+    const row = h.state.rows.get(auditId)!;
+    expect(row.state).toBe("done");
+    // kept as long as the website results (48 h), not just the single-audit TTL
+    expect(Date.parse(String(row.expires_at)) - Date.parse(String(row.created_at))).toBeGreaterThan(24 * 3600_000);
+    expect([...h.state.objects.keys()].sort()).toEqual(SHOTS.map((f) => `${auditId}/${f}`).sort());
+    forgetLocally(auditId);
+    const status = await getStatus(req(), ctx({ id: auditId }));
+    expect(status.status).toBe(200);
+    expect((await status.json()).state).toBe("done");
+    expect((await getShot(req(), ctx({ id: auditId, file: SHOTS[0] }))).status).toBe(200);
+    // the website Word report / page downloads get a folder with the page's screenshots (downloaded from Storage)
+    const seen = await jobs.withAuditDirs(new Map([[1, auditId]]), async (dirs) => SHOTS.filter((f) => fs.existsSync(path.join(dirs.get(1)!, f))));
+    expect(seen).toEqual(SHOTS);
+    expect(tmpShotDirs()).toEqual([]); // temporary folders are removed afterwards
+  });
+
+  it("records a failed page audit as an error", async () => {
+    h.state.audit = async () => { throw new Error("browser crashed"); };
+    const e = await jobs.runPageAudit("https://example.com/p", SITE).catch((x) => x as Error & { auditId: string });
+    expect(h.state.rows.get(e.auditId)!.state).toBe("error");
+  });
+
+  it("still tests the page when its audit row cannot be saved (the website job keeps the result)", async () => {
+    h.state.fail.insert = true;
+    const r = await jobs.runPageAudit("https://example.com/p", SITE);
+    expect(r.report.screenshots).toHaveLength(2);
+    expect(h.state.rows.size).toBe(0);
+  });
+});
+
 describe("Supabase persistence", () => {
   beforeEach(enableSupabase);
 

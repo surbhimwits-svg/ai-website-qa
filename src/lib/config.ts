@@ -87,6 +87,11 @@ export const config = {
     pageTimeoutMs: num(process.env.SITE_PAGE_TIMEOUT_MINUTES, 10) * 60 * 1000,
     jobTimeoutMs: num(process.env.SITE_JOB_TIMEOUT_MINUTES, 360) * 60 * 1000,
     maxActiveJobs: num(process.env.SITE_MAX_ACTIVE_JOBS, 2),
+    /**
+     * With Supabase (serverless hosts): how long one server invocation may work on a website job before it saves its
+     * progress and hands the job over to the next invocation. Must stay below the routes' maxDuration (300 s).
+     */
+    runBudgetMs: num(process.env.SITE_RUN_BUDGET_SECONDS, 270) * 1000,
     maxJobsPerClientPerHour: num(process.env.SITE_MAX_JOBS_PER_CLIENT_PER_HOUR, 5),
   },
 };

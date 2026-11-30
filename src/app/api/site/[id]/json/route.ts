@@ -1,4 +1,4 @@
-import { getSiteJob, reportReady, siteReport } from "@/lib/site/jobs";
+import { loadSiteJob, reportReady, siteReport } from "@/lib/site/jobs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -6,8 +6,14 @@ export const dynamic = "force-dynamic";
 /** Full JSON export: website summary plus every page's complete report (Fast Scan and, when run, Deep Testing). */
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const job = getSiteJob(id);
-  if (!job) return new Response("Website test not found or expired.", { status: 404 });
+  let loaded: Awaited<ReturnType<typeof loadSiteJob>>;
+  try {
+    loaded = await loadSiteJob(id, { reports: true, readOnly: true });
+  } catch {
+    return new Response("The website test could not be read. Please try again.", { status: 503 });
+  }
+  if (!loaded) return new Response("Website test not found or expired.", { status: 404 });
+  const { job } = loaded;
   if (!reportReady(job)) return new Response("The website report is not ready yet: URL discovery has not finished.", { status: 409 });
   const report = siteReport(job);
   const body = {

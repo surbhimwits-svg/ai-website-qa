@@ -4,10 +4,12 @@ import { trunc } from "../audit/common";
 import { fastScanContext, type FastScanContext } from "../audit/fast";
 import type { AuditReport } from "../audit/types";
 import { removeJobs, restoreAuditJob, runFastPageAudit, runPageAudit } from "../jobs";
+import { isSupabaseConfigured } from "../supabase/server";
 import { buildSiteReport, siteProgress, summarisePage } from "./aggregate";
 import { discoverSite, type DiscoverOptions, type DiscoveryResult } from "./discover";
+import { supabaseSiteOps, type RemoteSiteOps, type SiteSnapshot } from "./remoteStore";
 import { robotsFromJSON, robotsToJSON, type Robots } from "./robots";
-import { batchOf, diskStore, type PersistedJob, type SiteStore, type Stage } from "./store";
+import { batchOf, diskStore, type PageRecord, type PersistedJob, type SiteStore, type Stage } from "./store";
 import { RETRYABLE_OUTCOMES, TERMINAL_OUTCOMES, TERMINAL_PHASES, type DeepPhase, type DiscoveryInfo, type SiteMode, type SitePage, type SitePhase, type SiteReport, type SiteStatus } from "./types";
 import { dedupeKey, inScope, normalizeUrl, safeDisplayUrl } from "./urls";
 
@@ -39,6 +41,12 @@ export interface SiteJob {
   deep?: DeepRun;
   deps: SiteDeps;
   saveFailed?: boolean;
+  /** Shared storage only: this instance is running the job right now (its memory copy is the live one). */
+  owned?: boolean;
+  /** Shared storage only: no new page is started if it could not finish before this time (the invocation's time budget). */
+  deadline?: number;
+  /** Shared storage only: the job is being run by another instance (this copy is a read-only snapshot). */
+  runningElsewhere?: boolean;
 }
 
 /**
@@ -69,6 +77,12 @@ export interface SiteDeps {
   slotWaitMs: number;
   /** Where job state and page results are saved; null = memory only. */
   store: SiteStore | null;
+  /**
+   * Shared storage (Supabase) for serverless hosts: every instance reads jobs from it, the running instance owns the job
+   * (heartbeat), and a job is worked on for at most `runBudgetMs` per invocation, then continued by the next request.
+   */
+  remote?: RemoteSiteOps;
+  runBudgetMs?: number;
 }
 
 const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
@@ -78,7 +92,15 @@ const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) =
   signal.addEventListener("abort", done, { once: true });
 });
 
-export const defaultDeps = (): SiteDeps => ({
+export const defaultDeps = (): SiteDeps => {
+  const base = localDeps();
+  if (!isSupabaseConfigured()) return base;
+  // a Deep Testing page must finish within one invocation: its time limit is capped below the run budget
+  const budget = config.site.runBudgetMs;
+  return remoteDeps(supabaseSiteOps(), { ...base, runBudgetMs: budget, pageTimeoutMs: Math.min(base.pageTimeoutMs, Math.max(60_000, budget - 30_000)) });
+};
+
+const localDeps = (): SiteDeps => ({
   discover: discoverSite,
   audit: (url, jobId, o) => runPageAudit(url, jobId, o),
   fastAudit: (url, o) => runFastPageAudit(url, o),
@@ -95,6 +117,72 @@ export const defaultDeps = (): SiteDeps => ({
   slotWaitMs: config.site.slotWaitMs,
   store: diskStore(),
 });
+
+// ------------------------------------------------------------------ shared storage (Supabase) for serverless hosts
+/** Identifies this server instance as the owner of the website jobs it runs. */
+const INSTANCE = crypto.randomUUID();
+const docActive = (d: PersistedJob) => !TERMINAL_PHASES.includes(d.phase) || d.deep?.phase === "testing";
+/** Writes of one job are applied one at a time, in order (a late write never overtakes a newer one). */
+const chains = new Map<string, Promise<void>>();
+function enqueue(id: string, write: () => Promise<unknown>): Promise<void> {
+  const p = (chains.get(id) || Promise.resolve()).then(write).then(() => {}, (e) => { console.error("[site] could not save results", id, (e as Error)?.message || e); });
+  chains.set(id, p);
+  return p;
+}
+const flushWrites = (id: string) => chains.get(id) || Promise.resolve();
+
+/** SiteDeps whose store writes go to the shared database (only while this instance owns the job). */
+export function remoteDeps(ops: RemoteSiteOps, base: SiteDeps = localDeps()): SiteDeps {
+  const store: SiteStore = {
+    saveJob: (doc) => { void enqueue(doc.id, () => ops.saveDoc(doc, { active: docActive(doc), owner: INSTANCE })); },
+    savePage: (jobId, stage, page, report) => { const snap = structuredClone(page); void enqueue(jobId, () => ops.savePage(jobId, stage, snap, report)); },
+    load: () => null, // jobs are loaded asynchronously by loadSiteJob()
+    list: () => [], // expired jobs are purged in the database
+    remove: () => {},
+  };
+  return { ...base, store, remote: ops, runBudgetMs: base.runBudgetMs ?? config.site.runBudgetMs };
+}
+
+const staleBefore = () => new Date(Date.now() - config.auditStaleMs).toISOString();
+
+/**
+ * Runs `work` as the owner of the job (shared storage only): a heartbeat with the latest state is written every
+ * AUDIT_HEARTBEAT_SECONDS (it also picks up a cancellation requested on another instance), no new page starts after the
+ * invocation's time budget, and when the work ends every write is flushed and ownership is released, so the next
+ * request can continue the job. Returns the promise the route keeps alive with after().
+ */
+function launch(job: SiteJob, work: () => Promise<void>): Promise<void> {
+  const ops = job.deps.remote;
+  if (!ops) return work();
+  job.owned = true;
+  job.runningElsewhere = false;
+  job.deadline = Date.now() + (job.deps.runBudgetMs ?? config.site.runBudgetMs);
+  const beat = setInterval(() => {
+    void enqueue(job.id, async () => {
+      const doc = toPersisted(job);
+      const { cancelRequested } = await ops.heartbeat(doc, INSTANCE, docActive(doc));
+      if (cancelRequested) abortActive(job);
+    });
+  }, config.auditHeartbeatMs);
+  beat.unref?.();
+  return work().finally(async () => {
+    clearInterval(beat);
+    job.deadline = undefined;
+    await flushWrites(job.id);
+    const doc = toPersisted(job);
+    await enqueue(job.id, () => ops.release(doc, INSTANCE, docActive(doc)));
+    job.owned = false;
+  });
+}
+
+/** Stops whatever stage of the job is running (cancellation). */
+function abortActive(job: SiteJob) {
+  if (fastActive(job) && !job.cancel.signal.aborted) { logTo(job)("Cancellation requested — stopping the current page and skipping the rest…"); job.cancel.abort(); }
+  else if (deepActive(job) && !job.deep!.cancel.signal.aborted) { logTo(job)("Deep Testing cancellation requested — stopping the current page and skipping the rest…"); job.deep!.cancel.abort(); }
+}
+
+/** The promise of everything the job is doing right now (for after(): keeps a serverless function alive until it is done). */
+export const jobWork = (job: SiteJob): Promise<void> => Promise.all([job.done, job.deep?.done]).then(() => flushWrites(job.id));
 
 const g = globalThis as unknown as { __qaSites?: Map<string, SiteJob>; __qaSiteStarts?: Map<string, number[]>; __qaSiteDiskSweep?: number };
 const sites = (g.__qaSites ??= new Map<string, SiteJob>());
@@ -172,45 +260,135 @@ function loadJob(id: string, deps: SiteDeps): SiteJob | undefined {
   let saved: ReturnType<SiteStore["load"]>;
   try { saved = deps.store?.load(id) ?? null; } catch { return undefined; }
   if (!saved) return undefined;
+  return rebuildJob(saved, deps, "restart");
+}
+
+/**
+ * Rebuilds a job from its saved state and finished pages.
+ *  - restart:  (disk) the server restarted; a running job is marked interrupted (resumable), unfinished pages are not tested.
+ *  - live:     (shared storage) another instance is running the job right now; the snapshot is shown as it is.
+ *  - continue: (shared storage) nobody is running the unfinished job any more (time budget, function limit); unfinished
+ *              pages go back to the queue so this instance can continue the job.
+ */
+function rebuildJob(saved: { job: PersistedJob; records: PageRecord[] }, deps: SiteDeps, mode: "restart" | "live" | "continue"): SiteJob {
   const p = saved.job;
   const now = new Date().toISOString();
   const restartNote = "Not tested: the server restarted while the website test was running. Resume to test it.";
   const rebuild = (rows: SitePage[], stage: Stage, wasRunning: boolean) => {
-    const recs = new Map(saved!.records.filter((r) => r.stage === stage).map((r) => [r.page.no, r]));
+    const recs = new Map(saved.records.filter((r) => r.stage === stage).map((r) => [r.page.no, r]));
     const reports = new Map<number, AuditReport>();
     const pages = rows.map((row): SitePage => {
       const rec = recs.get(row.no);
       if (rec) { if (rec.report) reports.set(row.no, rec.report); return rec.page; }
-      if (TERMINAL_OUTCOMES.includes(row.outcome)) return row;
+      if (TERMINAL_OUTCOMES.includes(row.outcome) || mode === "live") return row;
       // a page that had not finished has no saved result: it is tested again (never counted as done)
       const base: SitePage = { no: row.no, url: row.url, outcome: "pending", issues: 0, warnings: 0, failedChecks: 0, categories: {} };
-      return wasRunning ? { ...base, outcome: "skipped", reason: restartNote, retryable: true } : base;
+      return wasRunning && mode === "restart" ? { ...base, outcome: "skipped", reason: restartNote, retryable: true } : base;
     });
     return { pages, reports };
   };
   const wasRunning = !TERMINAL_PHASES.includes(p.phase);
+  // discovery cannot be continued half-way: a job that stopped during discovery has failed (in every mode but live)
+  const lostDiscovery = wasRunning && !p.discovery && mode !== "live";
+  const interrupted = wasRunning && mode === "restart";
   const fast = rebuild(p.pages, "fast", wasRunning);
   const job: SiteJob = {
     id: p.id, url: p.url, client: p.client, mode: p.mode, requested: p.requested, maxPages: p.maxPages,
-    phase: wasRunning ? (p.discovery ? "interrupted" : "failed") : p.phase,
-    createdAt: p.createdAt, startedAt: p.startedAt, finishedAt: p.finishedAt || (wasRunning ? now : undefined),
-    error: wasRunning && !p.discovery ? "The server restarted during URL discovery. Please start the website test again." : p.error,
+    phase: lostDiscovery ? "failed" : interrupted ? "interrupted" : p.phase,
+    createdAt: p.createdAt, startedAt: p.startedAt, finishedAt: p.finishedAt || (interrupted || lostDiscovery ? now : undefined),
+    error: lostDiscovery ? (mode === "restart" ? "The server restarted during URL discovery. Please start the website test again." : "URL discovery stopped before it finished (server time limit). Please start the website test again.") : p.error,
     discovery: p.discovery, robots: robotsFromJSON(p.robots), observed: p.observed, pages: fast.pages, reports: fast.reports, log: p.log || [],
     cancel: new AbortController(), done: Promise.resolve(), deps,
   };
+  const deepWasRunning = p.deep?.phase === "testing";
   if (p.deep) {
-    const deepWasRunning = p.deep.phase === "testing";
     const d = rebuild(p.deep.pages, "deep", deepWasRunning);
-    job.deep = { phase: deepWasRunning ? "interrupted" : p.deep.phase, startedAt: p.deep.startedAt, finishedAt: p.deep.finishedAt || (deepWasRunning ? now : undefined),
+    const deepInterrupted = deepWasRunning && mode === "restart";
+    job.deep = { phase: deepInterrupted ? "interrupted" : p.deep.phase, startedAt: p.deep.startedAt, finishedAt: p.deep.finishedAt || (deepInterrupted ? now : undefined),
       pages: d.pages, reports: d.reports, cancel: new AbortController(), done: Promise.resolve() };
     // Deep Testing page reports (and their screenshots) are served by the existing audit routes again
-    for (const pg of d.pages) { const r = d.reports.get(pg.no); if (pg.auditId && r) restoreAuditJob(pg.auditId, pg.url, r, job.id); }
+    // (with shared storage they are saved in audit_jobs and Storage, and served from there by any instance)
+    if (!deps.remote) for (const pg of d.pages) { const r = d.reports.get(pg.no); if (pg.auditId && r) restoreAuditJob(pg.auditId, pg.url, r, job.id); }
   }
-  if (wasRunning || p.deep?.phase === "testing") {
+  if (mode === "restart" && (wasRunning || deepWasRunning)) {
     logTo(job)(`The server restarted while this website test was running. ${job.pages.filter((x) => TERMINAL_OUTCOMES.includes(x.outcome) && !x.retryable).length} finished page result(s) were recovered from disk.`);
     persist(job);
   }
+  if (lostDiscovery && mode === "continue") { logTo(job)(job.error!); persist(job); }
   return job;
+}
+
+/**
+ * A website job for a request. Without shared storage: from memory, else from disk (getSiteJob). With shared storage:
+ * the live copy when this instance is running the job; otherwise the latest saved state from the database. A job that
+ * is unfinished but no longer run by anyone (its invocation reached the time budget or the function limit) is claimed
+ * and continued here; `continued` is then the promise of that work, for the route to keep alive with after().
+ * `reports` loads every page's full report (needed for reports and downloads, not for status polling).
+ * Throws SiteStoreError when the database cannot be read.
+ */
+export async function loadSiteJob(id: string, opts: { reports?: boolean; deps?: SiteDeps; readOnly?: boolean } = {}): Promise<{ job: SiteJob; continued?: Promise<void> } | undefined> {
+  const deps = opts.deps ?? defaultDeps();
+  if (!deps.remote) { const job = getSiteJob(id, deps); return job && { job }; }
+  if (!ID.test(id)) return undefined;
+  const mem = sites.get(id);
+  if (mem?.owned) return { job: mem };
+  const snap = await deps.remote.load(id, { reports: !!opts.reports });
+  if (!snap) { sites.delete(id); return undefined; }
+  const live = !!snap.owner && !!snap.heartbeatAt && snap.heartbeatAt > staleBefore();
+  // readOnly (exports, downloads, page views): never continues a job; a job waiting to be continued shows as running
+  if (live || !docActive(snap.doc) || opts.readOnly) return { job: remember(fromSnapshot(snap, deps, "live")) };
+  // unfinished and nobody is running it: continue it here (only one instance wins the claim)
+  if (!(await deps.remote.claim(id, INSTANCE, staleBefore()))) return { job: remember(fromSnapshot(snap, deps, "live")) };
+  // the claim succeeded: reload with every report (the continued run builds the final website report)
+  const full = opts.reports ? snap : (await deps.remote.load(id, { reports: true })) ?? snap;
+  const job = fromSnapshot(full, deps, "continue");
+  job.owned = true; // claimed: this copy is the live one from now on
+  sites.set(id, job);
+  return { job, continued: continueJob(job, full.cancelRequested) };
+}
+
+function fromSnapshot(snap: SiteSnapshot, deps: SiteDeps, mode: "live" | "continue"): SiteJob {
+  const job = rebuildJob({ job: snap.doc, records: snap.records }, deps, mode);
+  if (mode === "live") {
+    job.runningElsewhere = docActive(snap.doc);
+    // shows "cancellation requested" while the owner is still stopping
+    if (snap.cancelRequested && job.runningElsewhere) { job.cancel.abort(); job.deep?.cancel.abort(); }
+  }
+  return job;
+}
+
+/** Keeps a read-only snapshot in memory unless this instance is running that job. */
+function remember(job: SiteJob): SiteJob {
+  if (!sites.get(job.id)?.owned) sites.set(job.id, job);
+  return job;
+}
+
+/** Continues a claimed job: the Fast Scan and/or Deep Testing pages that are still pending. */
+function continueJob(job: SiteJob, cancelRequested: boolean): Promise<void> {
+  return launch(job, async () => {
+    if (fastActive(job)) {
+      if (cancelRequested) job.cancel.abort();
+      logTo(job)("Continuing the website test in a new server invocation…");
+      job.done = runFast(job).catch((e) => failJob(job, e));
+      await job.done;
+    }
+    if (job.deep && deepActive(job)) {
+      const deep = job.deep;
+      if (cancelRequested) deep.cancel.abort();
+      logTo(job)("Continuing Deep Testing in a new server invocation…");
+      deep.done = runDeep(job, deep).catch((e) => deepFailed(job, deep, e));
+      await deep.done;
+    }
+    persist(job);
+  });
+}
+
+function deepFailed(job: SiteJob, deep: DeepRun, e: unknown) {
+  deep.phase = "completed_with_warnings";
+  deep.finishedAt = new Date().toISOString();
+  logTo(job)("Deep Testing failed unexpectedly.");
+  console.error("[site] deep testing failed", job.id, e);
+  persist(job);
 }
 
 // ------------------------------------------------------------------ limits
@@ -218,6 +396,8 @@ export type CreateResult = { ok: true; job: SiteJob } | { ok: false; status: num
 
 /** Fairness limits shared by starting a job, starting Deep Testing and resuming. */
 function checkLimits(client: SiteClient, self?: SiteJob, countStart = true): Exclude<CreateResult, { ok: true }> | null {
+  // with shared storage the limits were already checked against the database (memory holds only snapshots there)
+  if (self?.deps.remote) return null;
   const s = config.site;
   const mine = [...sites.values()].find((j) => j !== self && j.client.sid === client.sid && isActive(j));
   if (mine) return { ok: false, status: 409, error: "A full website test is already running for you. Wait for it to finish or cancel it first.", existingId: mine.id };
@@ -249,21 +429,85 @@ export function parsePageCount(input: unknown): { ok: true; value: number | "all
  */
 export function createSiteJob(url: string, maxPagesInput: unknown, client: SiteClient, deps: SiteDeps = defaultDeps(), opts: { mode?: unknown } = {}): CreateResult {
   cleanup(deps);
+  const prepared = prepareJob(url, maxPagesInput, client, deps, opts);
+  if (!prepared.ok) return prepared;
+  const limited = checkLimits(client);
+  if (limited) return limited;
+  const { job } = prepared;
+  sites.set(job.id, job);
+  persist(job);
+  job.done = launch(job, () => runSiteJob(job).catch((e) => failJob(job, e)));
+  return { ok: true, job };
+}
+
+function prepareJob(url: string, maxPagesInput: unknown, client: SiteClient, deps: SiteDeps, opts: { mode?: unknown }): CreateResult {
   const count = parsePageCount(maxPagesInput);
   if (!count.ok) return { ok: false, status: 400, error: count.error };
   const mode = opts.mode === undefined || opts.mode === null || opts.mode === "" ? "fast" : opts.mode;
   if (mode !== "fast" && mode !== "deep") return { ok: false, status: 400, error: 'The testing mode must be "fast" (Fast Website Scan) or "deep" (Deep Testing).' };
-  const limited = checkLimits(client);
-  if (limited) return limited;
-  const job: SiteJob = {
+  return { ok: true, job: {
     id: crypto.randomUUID(), url, client, mode, requested: count.value, maxPages: count.value === "all" ? config.site.maxPagesLimit : count.value,
     phase: "discovering", createdAt: Date.now(), startedAt: new Date().toISOString(),
     pages: [], reports: new Map(), log: [], cancel: new AbortController(), done: Promise.resolve(), deps,
-  };
+  } };
+}
+
+/** Fairness limits from the shared database (every instance sees every job); the hourly limit counts website jobs started. */
+async function checkRemoteLimits(ops: RemoteSiteOps, client: SiteClient, self?: SiteJob, countStart = true): Promise<Exclude<CreateResult, { ok: true }> | null> {
+  const s = config.site;
+  const r = await ops.limits(client, { since: new Date(Date.now() - 3600_000).toISOString(), liveAfter: new Date(Date.now() - 10 * 60_000).toISOString() });
+  if (r.mineActiveId && r.mineActiveId !== self?.id) return { ok: false, status: 409, error: "A full website test is already running for you. Wait for it to finish or cancel it first.", existingId: r.mineActiveId };
+  if (r.active - (self && r.mineActiveId === self.id ? 1 : 0) >= s.maxActiveJobs) return { ok: false, status: 429, error: "The server is busy with other full website tests. Please try again in a few minutes." };
+  if (countStart && r.recentStarts >= s.maxJobsPerClientPerHour) return { ok: false, status: 429, error: `Limit reached: at most ${s.maxJobsPerClientPerHour} full website tests (including Deep Testing runs) per hour. Please try again later.` };
+  return null;
+}
+
+/**
+ * Starts a website job. With shared storage the job row is saved (owned by this instance) before the id is returned, so
+ * every instance can find it; `work` is the promise to keep alive with after(). Rejects (with nothing started) when the
+ * database cannot be written. Without shared storage this is createSiteJob().
+ */
+export async function startSiteJob(url: string, maxPagesInput: unknown, client: SiteClient, deps: SiteDeps = defaultDeps(), opts: { mode?: unknown } = {}): Promise<CreateResult & { work?: Promise<void> }> {
+  const ops = deps.remote;
+  if (!ops) { const r = createSiteJob(url, maxPagesInput, client, deps, opts); return r.ok ? { ...r, work: jobWork(r.job) } : r; }
+  cleanup(deps);
+  const prepared = prepareJob(url, maxPagesInput, client, deps, opts);
+  if (!prepared.ok) return prepared;
+  const limited = await checkRemoteLimits(ops, client);
+  if (limited) return limited;
+  const { job } = prepared;
+  await ops.insert(toPersisted(job), { owner: INSTANCE, active: true, expiresAt: new Date(job.createdAt + config.site.resultsTtlMs).toISOString() });
   sites.set(job.id, job);
-  persist(job);
-  job.done = runSiteJob(job).catch((e) => failJob(job, e));
-  return { ok: true, job };
+  job.done = launch(job, () => runSiteJob(job).catch((e) => failJob(job, e)));
+  // expired jobs are removed in the background; a failure never affects the new job
+  const housekeeping = ops.purgeExpired().catch(() => console.error("[site] expired job cleanup failed"));
+  return { ok: true, job, work: Promise.all([jobWork(job), housekeeping]).then(() => {}) };
+}
+
+/**
+ * Deep Testing / retry / resume with shared storage: the job is claimed by this instance first (so two instances can never
+ * run it at once), then the existing start logic runs; ownership is released again if nothing was started.
+ */
+export async function runOnJob(id: string, start: (job: SiteJob) => CreateResult, client: SiteClient, opts: { countStart?: boolean; deps?: SiteDeps } = {}): Promise<CreateResult & { work?: Promise<void> }> {
+  const deps = opts.deps ?? defaultDeps();
+  const loaded = await loadSiteJob(id, { reports: !!deps.remote, deps, readOnly: true });
+  if (!loaded) return { ok: false, status: 404, error: "Website test not found or expired." };
+  const ops = deps.remote;
+  if (!ops) { const r = start(loaded.job); return r.ok ? { ...r, work: jobWork(r.job) } : r; }
+  // a job another instance is running (or that was just continued here) cannot take new work until it has finished
+  if (loaded.continued || loaded.job.runningElsewhere) return { ok: false, status: 409, error: "This website test is still running. Wait for it to finish first." };
+  const limited = await checkRemoteLimits(ops, client, loaded.job, opts.countStart ?? false);
+  if (limited) return limited;
+  if (!(await ops.claim(id, INSTANCE, staleBefore(), { resetCancel: true }))) return { ok: false, status: 409, error: "This website test is still running." };
+  // reload under ownership (another instance may have changed it between the read and the claim)
+  const fresh = await ops.load(id, { reports: true });
+  if (!fresh) return { ok: false, status: 404, error: "Website test not found or expired." };
+  const job = fromSnapshot({ ...fresh, cancelRequested: false }, deps, "live");
+  job.runningElsewhere = false;
+  sites.set(id, job);
+  const r = start(job);
+  if (!r.ok) { await ops.release(toPersisted(job), INSTANCE, docActive(toPersisted(job))).catch(() => {}); return r; }
+  return { ...r, work: jobWork(job) };
 }
 
 function failJob(job: SiteJob, e: unknown) {
@@ -319,6 +563,8 @@ function resetPage(page: SitePage) {
 
 type StopReason = { outcome: "cancelled" | "skipped"; reason: string };
 const CANCELLED_BEFORE: StopReason = { outcome: "cancelled", reason: "Cancelled by the user before this page was tested." };
+/** The invocation's time budget is used up: the remaining pages stay pending and the next invocation continues them. */
+const PAUSED: StopReason = { outcome: "skipped", reason: "paused" };
 
 /**
  * Processes the pending pages of one queue with a bounded worker pool: up to `concurrency` pages are tested at once; as soon
@@ -346,9 +592,14 @@ async function runQueue(job: SiteJob, stage: Stage, run: StageRun, o: {
   let stop: StopReason | undefined;
   let gate: Promise<void> = Promise.resolve();
   let lastStartAt = -Infinity;
+  let startedHere = 0;
 
+  // a page is started only if it can finish (its own time limit) before the invocation's deadline; at least one page
+  // is always started per invocation, so a job always makes progress
+  const outOfBudget = () => job.deadline !== undefined && startedHere > 0 && Date.now() + o.pageTimeoutMs > job.deadline;
   const stopNow = (): StopReason | undefined => signal.aborted ? CANCELLED_BEFORE
-    : Date.now() - t0 > deps.jobTimeoutMs ? { outcome: "skipped", reason: `Not tested: the job time limit (${Math.round(deps.jobTimeoutMs / 60000)} min) was reached.` } : undefined;
+    : Date.now() - t0 > deps.jobTimeoutMs ? { outcome: "skipped", reason: `Not tested: the job time limit (${Math.round(deps.jobTimeoutMs / 60000)} min) was reached.` }
+      : outOfBudget() ? PAUSED : undefined;
 
   /** Politeness: page starts are spaced at least delayMs apart across all workers. */
   // A FIFO gate: each page start waits until delayMs after the previous page's ACTUAL start. (Reserving start times in
@@ -445,12 +696,16 @@ async function runQueue(job: SiteJob, stage: Stage, run: StageRun, o: {
       if (!page) return;
       await waitTurn();
       if ((stop ??= stopNow())) { queue.unshift(page); return; }
+      startedHere++;
       await testPage(page);
     }
   }
   await Promise.all(Array.from({ length: Math.max(1, Math.min(o.concurrency, queue.length)) }, worker));
-  const final = stop ?? (signal.aborted ? CANCELLED_BEFORE : undefined);
+  // a cancellation that arrives after the budget ran out still cancels the remaining pages
+  const final = stop === PAUSED && signal.aborted ? CANCELLED_BEFORE : stop ?? (signal.aborted ? CANCELLED_BEFORE : undefined);
+  if (final === PAUSED) return true;
   if (final) for (const p of run.pages) if (p.outcome === "pending") { p.outcome = final.outcome; p.reason = final.reason; p.retryable = true; }
+  return false;
 }
 
 async function runFast(job: SiteJob) {
@@ -465,15 +720,23 @@ async function runFast(job: SiteJob) {
   const n = concurrencyFor(job, "fast");
   log(`Fast Website Scan: ${todo} page(s) to scan, ${n === 1 ? "one page at a time" : `up to ${n} pages at a time`}${crawlDelayMs(job) ? " (robots.txt sets a Crawl-delay)" : ""}, with HTTP + HTML parsing (no browser)${delay ? `, page starts at least ${delay / 1000}s apart` : ""}; each page has its own ${Math.round(deps.fastPageTimeoutMs / 1000)}s time limit.`);
   persist(job);
-  await runQueue(job, "fast", job, {
+  const paused = await runQueue(job, "fast", job, {
     delayMs: delay, pageTimeoutMs: deps.fastPageTimeoutMs, concurrency: n, retries: deps.retries,
     exec: async (_page, pageSignal, onStart) => ({ report: await deps.fastAudit(_page.url, { signal: pageSignal, onStart: () => onStart(), ctx }) }),
   });
+  if (paused) return pauseNote(job, "Fast Website Scan");
   job.finishedAt = new Date().toISOString();
   const allOk = job.pages.every((p) => p.outcome === "completed");
   job.phase = signal.aborted ? "cancelled" : allOk ? "completed" : "completed_with_warnings";
   const scanned = job.pages.filter((p) => p.outcome === "completed" || p.outcome === "completed_with_errors").length;
   log(job.phase === "cancelled" ? `Fast Website Scan cancelled. ${scanned} page result(s) are kept; you can resume to scan the rest.` : `Fast Website Scan finished: ${scanned} of ${job.pages.length} page(s) scanned.`);
+  persist(job);
+}
+
+/** The invocation's time budget ran out: progress is saved and the next request continues the job automatically. */
+function pauseNote(job: SiteJob, stage: string) {
+  const left = (job.deep && deepActive(job) && !fastActive(job) ? job.deep.pages : job.pages).filter((p) => p.outcome === "pending").length;
+  logTo(job)(`${stage}: ${left} page(s) left. Progress saved; the test continues automatically in a new server invocation.`);
   persist(job);
 }
 
@@ -554,13 +817,7 @@ export function startDeepTesting(id: string, urlsInput: unknown, client: SiteCli
   // a previous Deep Testing run of this job is replaced; its audit reports leave memory (screenshot folders are removed)
   if (job.deep) removeJobs(job.deep.pages.map((p) => p.auditId).filter((x): x is string => !!x));
   job.deep = deep;
-  deep.done = runDeep(job, deep).catch((e) => {
-    deep.phase = "completed_with_warnings";
-    deep.finishedAt = new Date().toISOString();
-    logTo(job)("Deep Testing failed unexpectedly.");
-    console.error("[site] deep testing failed", job.id, e);
-    persist(job);
-  });
+  deep.done = launch(job, () => runDeep(job, deep).catch((e) => deepFailed(job, deep, e)));
   return { ok: true, job };
 }
 
@@ -571,11 +828,12 @@ async function runDeep(job: SiteJob, deep: DeepRun) {
   const n = concurrencyFor(job, "deep");
   log(`Deep Testing ${deep.pages.length} selected page(s) ${n === 1 ? "one at a time" : `up to ${n} at a time`} with the full audit (Chromium, mobile/tablet/desktop views, screenshots, page load times)${delay ? `, page starts at least ${delay / 1000}s apart` : ""}.`);
   persist(job);
-  await runQueue(job, "deep", deep, {
+  const paused = await runQueue(job, "deep", deep, {
     // a full audit is expensive and deterministic enough: no automatic retry (the user can retry a failed page)
     delayMs: delay, pageTimeoutMs: deps.pageTimeoutMs, concurrency: n, retries: 0,
     exec: (page, signal, onStart) => deps.audit(page.url, job.id, { signal, onStart }),
   });
+  if (paused) return pauseNote(job, "Deep Testing");
   deep.finishedAt = new Date().toISOString();
   deep.phase = deep.cancel.signal.aborted ? "cancelled" : deep.pages.every((p) => p.outcome === "completed") ? "completed" : "completed_with_warnings";
   log(deep.phase === "cancelled" ? "Deep Testing cancelled." : `Deep Testing finished: ${deep.pages.filter((p) => p.outcome === "completed" || p.outcome === "completed_with_errors").length} of ${deep.pages.length} page(s) audited.`);
@@ -625,15 +883,15 @@ export function retrySitePages(id: string, input: { pages?: unknown; level?: unk
     const deep = job.deep!;
     deep.phase = "testing";
     deep.finishedAt = undefined;
-    deep.done = runDeep(job, deep).catch((e) => {
+    deep.done = launch(job, () => runDeep(job, deep).catch((e) => {
       deep.phase = "completed_with_warnings";
       deep.finishedAt = new Date().toISOString();
       console.error("[site] deep retry failed", job.id, e);
       persist(job);
-    });
+    }));
   } else {
     job.error = undefined;
-    job.done = runFast(job).catch((e) => failJob(job, e));
+    job.done = launch(job, () => runFast(job).catch((e) => failJob(job, e)));
   }
   return { ok: true, job };
 }
@@ -654,7 +912,7 @@ export function resumeSiteJob(id: string, client: SiteClient): CreateResult {
   job.cancel = new AbortController();
   job.error = undefined;
   logTo(job)(`Resuming from ${safeDisplayUrl(todo[0].url)}: ${todo.length} unfinished page(s); ${job.pages.length - todo.length} finished page result(s) are kept and not tested again.`);
-  job.done = runFast(job).catch((e) => failJob(job, e));
+  job.done = launch(job, () => runFast(job).catch((e) => failJob(job, e)));
   return { ok: true, job };
 }
 
@@ -669,6 +927,24 @@ export function cancelSiteJob(id: string): SiteJob | undefined {
     job.deep!.cancel.abort();
   }
   return job;
+}
+
+/**
+ * Cancels a running job from any instance. With shared storage: the owner (this instance, or another one through the
+ * database flag it reads with every heartbeat) stops the current page and skips the rest; a job waiting to be continued
+ * is continued here only to record the cancellation. `work` is the promise to keep alive with after(), if any.
+ */
+export async function requestSiteCancel(id: string, deps: SiteDeps = defaultDeps()): Promise<{ job: SiteJob; work?: Promise<void> } | undefined> {
+  if (!deps.remote) { const job = cancelSiteJob(id); return job && { job }; }
+  const loaded = await loadSiteJob(id, { deps });
+  if (!loaded) return undefined;
+  const { job } = loaded;
+  if (job.owned) { abortActive(job); return { job, work: loaded.continued ?? jobWork(job) }; }
+  if (job.runningElsewhere) {
+    await deps.remote.requestCancel(id);
+    job.cancel.abort(); job.deep?.cancel.abort(); // shown as "cancellation requested" until the owner has stopped
+  }
+  return { job };
 }
 
 /** In memory, or reloaded from disk (e.g. after a server restart or after leaving memory). */
